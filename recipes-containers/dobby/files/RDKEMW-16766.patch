@@ -1,0 +1,946 @@
+diff --git a/AppInfrastructure/Common/source/PollLoop.cpp b/AppInfrastructure/Common/source/PollLoop.cpp
+index 17121ef..9376065 100644
+--- a/AppInfrastructure/Common/source/PollLoop.cpp
++++ b/AppInfrastructure/Common/source/PollLoop.cpp
+@@ -38,6 +38,7 @@
+ #include <mutex>
+ #include <list>
+ #include <map>
++#include <inttypes.h>
+ 
+ 
+ #define MILLISEC_PER_NANOSEC   (1000L * 1000L)
+@@ -183,6 +184,13 @@ bool PollLoop::addSource(const std::shared_ptr<IPollSource>& source, int fd, uin
+ {
+     AI_LOG_FN_ENTRY();
+ 
++    AI_LOG_DEBUG("pollloop[%s] addSource request source=%p fd=%d events=0x%08x tid=%d",
++                 mName.c_str(),
++                 source.get(),
++                 fd,
++                 events,
++                 mEPollThreadId.load());
++
+     // Sanity check
+     if ((fd < 0) || (fcntl(fd, F_GETFD) < 0))
+     {
+@@ -337,6 +345,12 @@ void PollLoop::delSource(const std::shared_ptr<IPollSource>& source, int fd /*=
+ {
+     AI_LOG_FN_ENTRY();
+ 
++    AI_LOG_DEBUG("pollloop[%s] delSource request source=%p fd=%d tid=%d",
++                 mName.c_str(),
++                 source.get(),
++                 fd,
++                 mEPollThreadId.load());
++
+     std::lock_guard<Spinlock> locker(mLock);
+ 
+     // Try and find the source ... it means we have to temporarily lock all
+@@ -365,6 +379,14 @@ void PollLoop::delSource(const std::shared_ptr<IPollSource>& source, int fd /*=
+             }
+ 
+             // erase from the list of sources and exit
++            AI_LOG_DEBUG("pollloop[%s] delSource removing source=%p wrapperFd=%d requestedFd=%d events=0x%08x tid=%d",
++                         mName.c_str(),
++                         source.get(),
++                         it->fd,
++                         fd,
++                         it->events,
++                         mEPollThreadId.load());
++
+             mSources.erase(it);
+ 
+             AI_LOG_FN_EXIT();
+@@ -761,9 +783,26 @@ void PollLoop::run(const std::string& name, int priority)
+         // the events received
+         for (trigItor = triggered.begin(); trigItor != triggered.end(); ++trigItor)
+         {
++            const std::shared_ptr<IPollSource>& source = trigItor->first;
++            const epoll_event& triggeredEvent = trigItor->second;
++
++            AI_LOG_DEBUG("pollloop[%s] dispatching process source=%p fd=%d events=0x%08x tid=%d",
++                         mName.c_str(),
++                         source.get(),
++                         triggeredEvent.data.fd,
++                         triggeredEvent.events,
++                         mEPollThreadId.load());
++
+             // Call process() with a reference back to ourselves and the events
+             // triggered
+-            trigItor->first->process(shared_from_this(), trigItor->second);
++            source->process(shared_from_this(), triggeredEvent);
++
++            AI_LOG_DEBUG("pollloop[%s] completed process source=%p fd=%d events=0x%08x tid=%d",
++                         mName.c_str(),
++                         source.get(),
++                         triggeredEvent.data.fd,
++                         triggeredEvent.events,
++                         mEPollThreadId.load());
+         }
+ 
+         // Clear the map of triggered sources
+@@ -781,5 +820,3 @@ void PollLoop::run(const std::string& name, int priority)
+ 
+     AI_LOG_FN_EXIT();
+ }
+-
+-
+diff --git a/rdkPlugins/Logging/source/FileSink.cpp b/rdkPlugins/Logging/source/FileSink.cpp
+index fdf3c85..18068c2 100644
+--- a/rdkPlugins/Logging/source/FileSink.cpp
++++ b/rdkPlugins/Logging/source/FileSink.cpp
+@@ -29,6 +29,9 @@
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ #include <limits.h>
++#include <inttypes.h>
++#include <sys/syscall.h>
++#include <time.h>
+ 
+ /**
+  * @brief A logging sink that sends the contents of the container stdout/err to a given file. The file
+@@ -42,10 +45,27 @@ FileSink::FileSink(const std::string &containerId, std::shared_ptr<rt_dobby_sche
+     : mContainerConfig(containerConfig),
+       mContainerId(containerId),
+       mLimitHit(false),
+-      mBuf{}
++      mBuf{},
++      mClosing(false),
++      mProcessEntryCount(0),
++      mProcessExitCount(0),
++      mHupEventCount(0),
++      mInvalidFdEventCount(0),
++      mReadErrorCount(0),
++      mWriteErrorCount(0)
+ {
+     AI_LOG_FN_ENTRY();
+ 
++    const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    AI_LOG_INFO("FileSink[%p] ctor container='%s' tid=%d mono=%lld.%09ld",
++                this,
++                mContainerId.c_str(),
++                tid,
++                static_cast<long long>(ts.tv_sec),
++                ts.tv_nsec);
++
+     // If we can't open dev/null something weird is going on
+     mDevNullFd = open("/dev/null", O_CLOEXEC | O_WRONLY);
+     if (mDevNullFd < 0)
+@@ -83,11 +103,39 @@ FileSink::FileSink(const std::string &containerId, std::shared_ptr<rt_dobby_sche
+         }
+     }
+ 
++    AI_LOG_INFO("FileSink[%p] ctor complete container='%s' outputFd=%d devNullFd=%d limit=%zd path='%s'",
++                this,
++                mContainerId.c_str(),
++                mOutputFileFd,
++                mDevNullFd,
++                mFileSizeLimit,
++                mOutputFilePath.c_str());
++
+     AI_LOG_FN_EXIT();
+ }
+ 
+ FileSink::~FileSink()
+ {
++    mClosing.store(true);
++
++    const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    AI_LOG_WARN("FileSink[%p] dtor begin container='%s' tid=%d mono=%lld.%09ld entries=%" PRIu64 " exits=%" PRIu64 " hup=%" PRIu64 " invalidFd=%" PRIu64 " readErr=%" PRIu64 " writeErr=%" PRIu64 " outputFd=%d devNullFd=%d",
++                this,
++                mContainerId.c_str(),
++                tid,
++                static_cast<long long>(ts.tv_sec),
++                ts.tv_nsec,
++                mProcessEntryCount.load(),
++                mProcessExitCount.load(),
++                mHupEventCount.load(),
++                mInvalidFdEventCount.load(),
++                mReadErrorCount.load(),
++                mWriteErrorCount.load(),
++                mOutputFileFd,
++                mDevNullFd);
++
+     // Close everything we opened; avoid closing the same fd twice
+     if (mOutputFileFd >= 0 && mOutputFileFd != mDevNullFd)
+     {
+@@ -104,6 +152,12 @@ FileSink::~FileSink()
+             AI_LOG_SYS_ERROR(errno, "Failed to close /dev/null");
+         }
+     }
++
++    AI_LOG_WARN("FileSink[%p] dtor end container='%s' entries=%" PRIu64 " exits=%" PRIu64,
++                this,
++                mContainerId.c_str(),
++                mProcessEntryCount.load(),
++                mProcessExitCount.load());
+ }
+ 
+ /**
+@@ -120,8 +174,16 @@ void FileSink::DumpLog(const int bufferFd)
+ 
+     std::lock_guard<std::mutex> locker(mLock);
+ 
++    AI_LOG_DEBUG("FileSink[%p] DumpLog container='%s' bufferFd=%d outputFd=%d closing=%d",
++                 this,
++                 mContainerId.c_str(),
++                 bufferFd,
++                 mOutputFileFd,
++                 mClosing.load() ? 1 : 0);
++
+     if (mOutputFileFd < 0) {
+         AI_LOG_ERROR("Invalid output file descriptor");
++        mInvalidFdEventCount.fetch_add(1);
+         return;
+      }
+ 
+@@ -144,6 +206,7 @@ void FileSink::DumpLog(const int bufferFd)
+             // Write to the output file
+             if (write(mOutputFileFd, mBuf, ret) < 0)
+             {
++                mWriteErrorCount.fetch_add(1);
+                 AI_LOG_SYS_ERROR(errno, "Write failed");
+             }
+         }
+@@ -156,7 +219,11 @@ void FileSink::DumpLog(const int bufferFd)
+                             mContainerId.c_str(), mFileSizeLimit);
+             }
+             mLimitHit = true;
+-            write(mDevNullFd, mBuf, ret);
++            if (write(mDevNullFd, mBuf, ret) < 0)
++            {
++                mWriteErrorCount.fetch_add(1);
++                AI_LOG_SYS_ERROR(errno, "Write to /dev/null failed");
++            }
+         }
+     }
+ 
+@@ -178,8 +245,39 @@ void FileSink::DumpLog(const int bufferFd)
+  */
+ void FileSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop, epoll_event event)
+ {
++    mProcessEntryCount.fetch_add(1);
++
++    const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++
+     std::lock_guard<std::mutex> locker(mLock);
+ 
++    AI_LOG_DEBUG("FileSink[%p] process enter container='%s' tid=%d mono=%lld.%09ld events=0x%08x fd=%d closing=%d outputFd=%d devNullFd=%d entries=%" PRIu64 " exits=%" PRIu64,
++                 this,
++                 mContainerId.c_str(),
++                 tid,
++                 static_cast<long long>(ts.tv_sec),
++                 ts.tv_nsec,
++                 event.events,
++                 event.data.fd,
++                 mClosing.load() ? 1 : 0,
++                 mOutputFileFd,
++                 mDevNullFd,
++                 mProcessEntryCount.load(),
++                 mProcessExitCount.load());
++
++    if (event.data.fd < 0)
++    {
++        mInvalidFdEventCount.fetch_add(1);
++        AI_LOG_ERROR("FileSink[%p] process received invalid fd=%d events=0x%08x",
++                     this,
++                     event.data.fd,
++                     event.events);
++        mProcessExitCount.fetch_add(1);
++        return;
++    }
++
+     if (event.events & EPOLLIN)
+     {
+         ssize_t ret;
+@@ -199,7 +297,9 @@ void FileSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop, epo
+                 }
+ 
+                 // Something went wrong whilst reading
++                mReadErrorCount.fetch_add(1);
+                 AI_LOG_SYS_ERROR(errno, "Read from container %s tty failed", mContainerId.c_str());
++                mProcessExitCount.fetch_add(1);
+                 return;
+             }
+ 
+@@ -209,6 +309,7 @@ void FileSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop, epo
+                 // Write to the output file
+                 if (write(mOutputFileFd, mBuf, ret) < 0)
+                 {
++                    mWriteErrorCount.fetch_add(1);
+                     AI_LOG_SYS_ERROR(errno, "Write to %s failed", mOutputFilePath.c_str());
+                 }
+             }
+@@ -221,14 +322,26 @@ void FileSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop, epo
+                                 mContainerId.c_str(), mFileSizeLimit);
+                 }
+                 mLimitHit = true;
+-                write(mDevNullFd, mBuf, ret);
++                if (write(mDevNullFd, mBuf, ret) < 0)
++                {
++                    mWriteErrorCount.fetch_add(1);
++                    AI_LOG_SYS_ERROR(errno, "Write to /dev/null failed");
++                }
+             }
+         }
+ 
++        mProcessExitCount.fetch_add(1);
+         return;
+     }
+     else if (event.events & EPOLLHUP)
+     {
++        mHupEventCount.fetch_add(1);
++        AI_LOG_INFO("FileSink[%p] process HUP container='%s' fd=%d closing=%d",
++                    this,
++                    mContainerId.c_str(),
++                    event.data.fd,
++                    mClosing.load() ? 1 : 0);
++
+         pollLoop->delSource(shared_from_this(), event.data.fd);
+ 
+         // Clean up - close the ptty fd
+@@ -237,6 +350,15 @@ void FileSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop, epo
+             AI_LOG_SYS_ERROR(errno, "Failed to close container ptty fd %d", event.data.fd);
+         }
+     }
++    else
++    {
++        AI_LOG_DEBUG("FileSink[%p] process unhandled events=0x%08x fd=%d",
++                     this,
++                     event.events,
++                     event.data.fd);
++    }
++
++    mProcessExitCount.fetch_add(1);
+ 
+     // Don't handle any other events
+     return;
+diff --git a/rdkPlugins/Logging/source/FileSink.h b/rdkPlugins/Logging/source/FileSink.h
+index 5a315fd..092351f 100644
+--- a/rdkPlugins/Logging/source/FileSink.h
++++ b/rdkPlugins/Logging/source/FileSink.h
+@@ -21,6 +21,8 @@
+ 
+ #include "ILoggingSink.h"
+ 
++#include <atomic>
++
+ class FileSink : public ILoggingSink
+ {
+ public:
+@@ -49,4 +51,13 @@ private:
+     char mBuf[PTY_BUFFER_SIZE];
+ 
+     std::mutex mLock;
++
++    // Instrumentation for lifecycle/race diagnosis
++    std::atomic<bool> mClosing;
++    std::atomic<uint64_t> mProcessEntryCount;
++    std::atomic<uint64_t> mProcessExitCount;
++    std::atomic<uint64_t> mHupEventCount;
++    std::atomic<uint64_t> mInvalidFdEventCount;
++    std::atomic<uint64_t> mReadErrorCount;
++    std::atomic<uint64_t> mWriteErrorCount;
+ };
+\ No newline at end of file
+diff --git a/rdkPlugins/Logging/source/JournaldSink.cpp b/rdkPlugins/Logging/source/JournaldSink.cpp
+index b81f99f..fb394fc 100644
+--- a/rdkPlugins/Logging/source/JournaldSink.cpp
++++ b/rdkPlugins/Logging/source/JournaldSink.cpp
+@@ -27,13 +27,17 @@
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ #include <algorithm>
++#include <inttypes.h>
++#include <sys/types.h>
++#include <unistd.h>
+ 
+ #include <systemd/sd-journal.h>
+ 
+ #include <Logging.h>
+ 
+ JournaldSink::JournaldSink(const std::string &containerId, std::shared_ptr<rt_dobby_schema> &containerConfig)
+-    : mContainerConfig(containerConfig),
++    : mJournaldSteamFd(-1),
++      mContainerConfig(containerConfig),
+       mContainerId(containerId),
+       mBuf{}
+ {
+@@ -41,6 +45,11 @@ JournaldSink::JournaldSink(const std::string &containerId, std::shared_ptr<rt_do
+     // journald will handle line breaks etc automatically
+     AI_LOG_FN_ENTRY();
+ 
++    AI_LOG_INFO("JournaldSink[%p] ctor container=%s tid=%ld",
++                this,
++                mContainerId.c_str(),
++                static_cast<long>(gettid()));
++
+     int logPriority = LOG_INFO;
+     if (mContainerConfig->rdk_plugins->logging->data->journald_options)
+     {
+@@ -84,13 +93,29 @@ JournaldSink::JournaldSink(const std::string &containerId, std::shared_ptr<rt_do
+ 
+ JournaldSink::~JournaldSink()
+ {
+-    if (mJournaldSteamFd > 0)
++    mIsDestructing.store(true);
++
++    AI_LOG_WARN("JournaldSink[%p] dtor begin container=%s fd=%d processCalls=%" PRIu64 " inFlight=%" PRIu64 " tid=%ld",
++                this,
++                mContainerId.c_str(),
++                mJournaldSteamFd,
++                mProcessCalls.load(),
++                mProcessInFlight.load(),
++                static_cast<long>(gettid()));
++
++    if (mJournaldSteamFd >= 0)
+     {
+         if (close(mJournaldSteamFd) < 0)
+         {
+             AI_LOG_SYS_ERROR(errno, "Failed to close journald stream");
+         }
++        mJournaldSteamFd = -1;
+     }
++
++    AI_LOG_WARN("JournaldSink[%p] dtor end container=%s tid=%ld",
++                this,
++                mContainerId.c_str(),
++                static_cast<long>(gettid()));
+ }
+ 
+ void JournaldSink::DumpLog(const int bufferFd)
+@@ -114,8 +139,29 @@ void JournaldSink::DumpLog(const int bufferFd)
+ 
+ void JournaldSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop, epoll_event event)
+ {
++    mProcessCalls.fetch_add(1);
++    mProcessInFlight.fetch_add(1);
++
++    AI_LOG_DEBUG("JournaldSink[%p] process enter container=%s events=0x%x fd=%d destructing=%d inFlight=%" PRIu64 " tid=%ld",
++                 this,
++                 mContainerId.c_str(),
++                 event.events,
++                 event.data.fd,
++                 mIsDestructing.load() ? 1 : 0,
++                 mProcessInFlight.load(),
++                 static_cast<long>(gettid()));
++
+     std::lock_guard<std::mutex> locker(mLock);
+ 
++    if (mIsDestructing.load())
++    {
++        AI_LOG_WARN("JournaldSink[%p] process called during teardown container=%s events=0x%x fd=%d",
++                    this,
++                    mContainerId.c_str(),
++                    event.events,
++                    event.data.fd);
++    }
++
+     // Got some data, yay
+     if (event.events & EPOLLIN)
+     {
+@@ -130,24 +176,63 @@ void JournaldSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop,
+                 // We've reached the end of the data we can read so we're done here
+                 if (errno == EWOULDBLOCK)
+                 {
++                    AI_LOG_DEBUG("JournaldSink[%p] process exit EWOULDBLOCK container=%s fd=%d",
++                                 this,
++                                 mContainerId.c_str(),
++                                 event.data.fd);
++                    mProcessInFlight.fetch_sub(1);
+                     return;
+                 }
+ 
+                 // Something went wrong whilst reading
+-                AI_LOG_SYS_ERROR(errno, "Read from container %s tty failed", mContainerId.c_str());
++                AI_LOG_SYS_ERROR(errno, "Read from container %s tty failed (sink=%p fd=%d events=0x%x)",
++                                 mContainerId.c_str(), this, event.data.fd, event.events);
++                mProcessInFlight.fetch_sub(1);
++                return;
++            }
++
++            if (ret == 0)
++            {
++                AI_LOG_DEBUG("JournaldSink[%p] read EOF container=%s fd=%d",
++                             this,
++                             mContainerId.c_str(),
++                             event.data.fd);
++                break;
++            }
++
++            if (mJournaldSteamFd < 0)
++            {
++                AI_LOG_ERROR("JournaldSink[%p] invalid journald fd during process container=%s sourceFd=%d",
++                             this,
++                             mContainerId.c_str(),
++                             event.data.fd);
++                mProcessInFlight.fetch_sub(1);
+                 return;
+             }
+ 
+             if (write(mJournaldSteamFd, mBuf, ret) < 0)
+             {
+-                AI_LOG_SYS_ERROR(errno, "Write to journald stream failed");
++                AI_LOG_SYS_ERROR(errno, "Write to journald stream failed (sink=%p journaldFd=%d sourceFd=%d)",
++                                 this, mJournaldSteamFd, event.data.fd);
+             }
+         }
+ 
++        AI_LOG_DEBUG("JournaldSink[%p] process exit EPOLLIN container=%s fd=%d inFlight(before dec)=%" PRIu64,
++                     this,
++                     mContainerId.c_str(),
++                     event.data.fd,
++                     mProcessInFlight.load());
++        mProcessInFlight.fetch_sub(1);
+         return;
+     }
+-    else if (event.events & EPOLLHUP)
++    else if (event.events & (EPOLLHUP | EPOLLRDHUP | EPOLLERR))
+     {
++        AI_LOG_WARN("JournaldSink[%p] terminal event container=%s events=0x%x fd=%d",
++                    this,
++                    mContainerId.c_str(),
++                    event.events,
++                    event.data.fd);
++
+         pollLoop->delSource(shared_from_this(), event.data.fd);
+ 
+         // Clean up - close the ptty fd
+@@ -157,6 +242,14 @@ void JournaldSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop,
+         }
+     }
+ 
++    AI_LOG_DEBUG("JournaldSink[%p] process exit container=%s events=0x%x fd=%d inFlight(before dec)=%" PRIu64,
++                 this,
++                 mContainerId.c_str(),
++                 event.events,
++                 event.data.fd,
++                 mProcessInFlight.load());
++    mProcessInFlight.fetch_sub(1);
++
+     // Don't handle any other events
+     return;
+ }
+\ No newline at end of file
+diff --git a/rdkPlugins/Logging/source/JournaldSink.h b/rdkPlugins/Logging/source/JournaldSink.h
+index 43b84e3..40dfce8 100644
+--- a/rdkPlugins/Logging/source/JournaldSink.h
++++ b/rdkPlugins/Logging/source/JournaldSink.h
+@@ -21,6 +21,8 @@
+ 
+ #include "ILoggingSink.h"
+ 
++#include <atomic>
++
+ class JournaldSink : public ILoggingSink
+ {
+ public:
+@@ -40,4 +42,9 @@ private:
+     char mBuf[PTY_BUFFER_SIZE];
+ 
+     std::mutex mLock;
++
++    // Instrumentation fields to trace lifecycle and in-flight processing
++    std::atomic<bool> mIsDestructing{false};
++    std::atomic<uint64_t> mProcessCalls{0};
++    std::atomic<uint64_t> mProcessInFlight{0};
+ };
+\ No newline at end of file
+diff --git a/rdkPlugins/Logging/source/LoggingPlugin.cpp b/rdkPlugins/Logging/source/LoggingPlugin.cpp
+index 594ad39..44a115f 100644
+--- a/rdkPlugins/Logging/source/LoggingPlugin.cpp
++++ b/rdkPlugins/Logging/source/LoggingPlugin.cpp
+@@ -25,6 +25,7 @@
+ #include <sstream>
+ #include <string.h>
+ #include <map>
++#include <inttypes.h>
+ 
+ #if defined(USE_SYSTEMD)
+ #include "JournaldSink.h"
+@@ -61,15 +62,37 @@ LoggingPlugin::~LoggingPlugin()
+ {
+     AI_LOG_FN_ENTRY();
+ 
++    mTeardownStarted.store(true);
++    AI_LOG_INFO("LoggingPlugin teardown started for container '%s' (sink=%p, pollLoop=%p, registerCalls=%" PRIu64 ", dumpCalls=%" PRIu64 ")",
++                mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                mSink.get(),
++                mPollLoop.get(),
++                mRegisterPollSourcesCalls.load(),
++                mDumpToLogCalls.load());
++
+     // Make sure we clean up after ourselves
+     if (mSink && mPollLoop)
+     {
+-        if (mPollLoop->hasSource(mSink))
++        const bool hasSource = mPollLoop->hasSource(mSink);
++        AI_LOG_INFO("LoggingPlugin teardown source check for container '%s' (sink=%p, hasSource=%s)",
++                    mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                    mSink.get(),
++                    hasSource ? "true" : "false");
++
++        if (hasSource)
+         {
++            AI_LOG_INFO("LoggingPlugin removing sink from poll loop for container '%s' (sink=%p)",
++                        mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                        mSink.get());
+             mPollLoop->delSource(mSink);
+         }
+     }
+ 
++    AI_LOG_INFO("LoggingPlugin teardown complete for container '%s' (sink=%p, pollLoop=%p)",
++                mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                mSink.get(),
++                mPollLoop.get());
++
+     AI_LOG_FN_EXIT();
+ }
+ 
+@@ -152,11 +175,28 @@ void LoggingPlugin::RegisterPollSources(int fd, std::shared_ptr<AICommon::IPollL
+ {
+     AI_LOG_FN_ENTRY();
+ 
++    const uint64_t registerCall = ++mRegisterPollSourcesCalls;
++    AI_LOG_INFO("RegisterPollSources[%"
++                PRIu64 "] container='%s' fd=%d pollLoopArg=%p teardownStarted=%s sink=%p storedPollLoop=%p",
++                registerCall,
++                mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                fd,
++                pollLoop.get(),
++                mTeardownStarted.load() ? "true" : "false",
++                mSink.get(),
++                mPollLoop.get());
++
+     // If we haven't already created a sink, then create one
+     if (!mSink)
+     {
+         mSink = CreateSink(GetContainerSink());
+ 
++        AI_LOG_INFO("RegisterPollSources[%"
++                    PRIu64 "] created sink for container '%s' sink=%p",
++                    registerCall,
++                    mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                    mSink.get());
++
+         if (mSink == nullptr)
+         {
+             AI_LOG_ERROR_EXIT("Failed to create container sink - cannot setup logging");
+@@ -167,6 +207,19 @@ void LoggingPlugin::RegisterPollSources(int fd, std::shared_ptr<AICommon::IPollL
+     if (!mPollLoop)
+     {
+         mPollLoop = std::move(pollLoop);
++        AI_LOG_INFO("RegisterPollSources[%"
++                    PRIu64 "] stored pollLoop for container '%s' pollLoop=%p",
++                    registerCall,
++                    mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                    mPollLoop.get());
++    }
++
++    if (!mPollLoop)
++    {
++        AI_LOG_ERROR("RegisterPollSources[%" PRIu64 "] poll loop is null for container '%s'",
++                     registerCall,
++                     mUtils ? mUtils->getContainerId().c_str() : "unknown");
++        return;
+     }
+ 
+     // Register the poll source
+@@ -174,6 +227,15 @@ void LoggingPlugin::RegisterPollSources(int fd, std::shared_ptr<AICommon::IPollL
+     {
+         AI_LOG_ERROR("Failed to add logging poll source for container %s", mUtils->getContainerId().c_str());
+     }
++    else
++    {
++        AI_LOG_INFO("RegisterPollSources[%"
++                    PRIu64 "] added source for container '%s' sink=%p fd=%d",
++                    registerCall,
++                    mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                    mSink.get(),
++                    fd);
++    }
+ 
+     AI_LOG_FN_EXIT();
+ }
+@@ -190,15 +252,44 @@ void LoggingPlugin::DumpToLog(const int bufferFd)
+ {
+     AI_LOG_FN_ENTRY();
+ 
++    const uint64_t dumpCall = ++mDumpToLogCalls;
++    AI_LOG_INFO("DumpToLog[%"
++                PRIu64 "] container='%s' bufferFd=%d teardownStarted=%s sink=%p",
++                dumpCall,
++                mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                bufferFd,
++                mTeardownStarted.load() ? "true" : "false",
++                mSink.get());
++
+     if (!mSink)
+     {
+         mSink = CreateSink(GetContainerSink());
++        AI_LOG_INFO("DumpToLog[%"
++                    PRIu64 "] lazily created sink for container '%s' sink=%p",
++                    dumpCall,
++                    mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                    mSink.get());
++    }
++
++    if (!mSink)
++    {
++        AI_LOG_ERROR("DumpToLog[%" PRIu64 "] failed to create sink for container '%s'",
++                     dumpCall,
++                     mUtils ? mUtils->getContainerId().c_str() : "unknown");
++        return;
+     }
+ 
+     // Block and write the contents of the bufferFd to the
+     // log sink
+     mSink->DumpLog(bufferFd);
+ 
++    AI_LOG_INFO("DumpToLog[%"
++                PRIu64 "] complete for container='%s' sink=%p bufferFd=%d",
++                dumpCall,
++                mUtils ? mUtils->getContainerId().c_str() : "unknown",
++                mSink.get(),
++                bufferFd);
++
+     AI_LOG_FN_EXIT();
+ }
+ 
+diff --git a/rdkPlugins/Logging/source/LoggingPlugin.h b/rdkPlugins/Logging/source/LoggingPlugin.h
+index 4bc0a98..d150114 100644
+--- a/rdkPlugins/Logging/source/LoggingPlugin.h
++++ b/rdkPlugins/Logging/source/LoggingPlugin.h
+@@ -31,6 +31,7 @@
+ #include <string>
+ #include <memory>
+ #include <mutex>
++#include <atomic>
+ 
+ // Max pty buffer size is 4096
+ #define PTY_BUFFER_SIZE 4096
+@@ -86,6 +87,11 @@ private:
+ 
+     std::shared_ptr<ILoggingSink> mSink;
+     std::shared_ptr<AICommon::IPollLoop> mPollLoop;
++
++    // Instrumentation flags to trace teardown races / late poll callbacks
++    std::atomic<bool> mTeardownStarted{false};
++    std::atomic<uint64_t> mRegisterPollSourcesCalls{0};
++    std::atomic<uint64_t> mDumpToLogCalls{0};
+ };
+ 
+ #endif // !defined(LOGGINGPLUGIN_H)
+diff --git a/rdkPlugins/Logging/source/NullSink.cpp b/rdkPlugins/Logging/source/NullSink.cpp
+index 6d0c4e4..e73f5a9 100644
+--- a/rdkPlugins/Logging/source/NullSink.cpp
++++ b/rdkPlugins/Logging/source/NullSink.cpp
+@@ -27,16 +27,29 @@
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ #include <algorithm>
++#include <sys/syscall.h>
+ 
+ #include <Logging.h>
+ 
+ NullSink::NullSink(const std::string &containerId, std::shared_ptr<rt_dobby_schema> &containerConfig)
+-    : mContainerConfig(containerConfig),
++    : mDevNullFd(-1),
++      mContainerConfig(containerConfig),
+       mContainerId(containerId),
+-      mBuf{}
++      mBuf{},
++      mIsClosing(false),
++      mIsClosed(false),
++      mProcessEntryCount(0),
++      mProcessExitCount(0),
++      mProcessHupCount(0),
++      mProcessErrCount(0)
+ {
+     AI_LOG_FN_ENTRY();
+ 
++    AI_LOG_INFO("NullSink[%s] ctor this=%p tid=%d",
++                mContainerId.c_str(),
++                this,
++                static_cast<int>(syscall(SYS_gettid)));
++
+     mDevNullFd = open("/dev/null", O_CLOEXEC | O_WRONLY);
+     if (mDevNullFd < 0)
+     {
+@@ -48,13 +61,33 @@ NullSink::NullSink(const std::string &containerId, std::shared_ptr<rt_dobby_sche
+ 
+ NullSink::~NullSink()
+ {
+-    if (mDevNullFd > 0)
++    mIsClosing = true;
++
++    AI_LOG_INFO("NullSink[%s] dtor begin this=%p devNullFd=%d processEntry=%llu processExit=%llu hup=%llu err=%llu tid=%d",
++                mContainerId.c_str(),
++                this,
++                mDevNullFd,
++                static_cast<unsigned long long>(mProcessEntryCount),
++                static_cast<unsigned long long>(mProcessExitCount),
++                static_cast<unsigned long long>(mProcessHupCount),
++                static_cast<unsigned long long>(mProcessErrCount),
++                static_cast<int>(syscall(SYS_gettid)));
++
++    if (mDevNullFd >= 0)
+     {
+         if (close(mDevNullFd) < 0)
+         {
+             AI_LOG_SYS_ERROR(errno, "Failed to close /dev/null stream");
+         }
++        mDevNullFd = -1;
+     }
++
++    mIsClosed = true;
++
++    AI_LOG_INFO("NullSink[%s] dtor end this=%p tid=%d",
++                mContainerId.c_str(),
++                this,
++                static_cast<int>(syscall(SYS_gettid)));
+ }
+ 
+ void NullSink::DumpLog(const int bufferFd)
+@@ -80,6 +113,43 @@ void NullSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop, epo
+ {
+     std::lock_guard<std::mutex> locker(mLock);
+ 
++    ++mProcessEntryCount;
++
++    AI_LOG_DEBUG("NullSink[%s] process enter this=%p fd=%d events=0x%08x closing=%d closed=%d entry=%llu exit=%llu tid=%d",
++                 mContainerId.c_str(),
++                 this,
++                 event.data.fd,
++                 event.events,
++                 static_cast<int>(mIsClosing),
++                 static_cast<int>(mIsClosed),
++                 static_cast<unsigned long long>(mProcessEntryCount),
++                 static_cast<unsigned long long>(mProcessExitCount),
++                 static_cast<int>(syscall(SYS_gettid)));
++
++    if (!pollLoop)
++    {
++        ++mProcessErrCount;
++        AI_LOG_ERROR("NullSink[%s] process called with null pollLoop this=%p fd=%d events=0x%08x",
++                     mContainerId.c_str(),
++                     this,
++                     event.data.fd,
++                     event.events);
++        ++mProcessExitCount;
++        return;
++    }
++
++    if (event.data.fd < 0)
++    {
++        ++mProcessErrCount;
++        AI_LOG_ERROR("NullSink[%s] process called with invalid fd=%d this=%p events=0x%08x",
++                     mContainerId.c_str(),
++                     event.data.fd,
++                     this,
++                     event.events);
++        ++mProcessExitCount;
++        return;
++    }
++
+     // Got some data, yay
+     if (event.events & EPOLLIN)
+     {
+@@ -95,33 +165,66 @@ void NullSink::process(const std::shared_ptr<AICommon::IPollLoop> &pollLoop, epo
+                 // We've reached the end of the data we can read so we're done here
+                 if (errno == EWOULDBLOCK)
+                 {
++                    ++mProcessExitCount;
++                    AI_LOG_DEBUG("NullSink[%s] process EPOLLIN drained fd=%d this=%p",
++                                 mContainerId.c_str(),
++                                 event.data.fd,
++                                 this);
+                     return;
+                 }
+ 
+                 // Something went wrong whilst reading
++                ++mProcessErrCount;
+                 AI_LOG_SYS_ERROR(errno, "Read from container %s tty failed", mContainerId.c_str());
++                ++mProcessExitCount;
+                 return;
+             }
+ 
+             if (write(mDevNullFd, mBuf, ret) < 0)
+             {
++                ++mProcessErrCount;
+                 AI_LOG_SYS_ERROR(errno, "Write to /dev/null stream failed");
+             }
+         }
+-
+-        return;
+     }
+-    else if (event.events & EPOLLHUP)
++    else if (event.events & (EPOLLHUP | EPOLLRDHUP | EPOLLERR))
+     {
++        ++mProcessHupCount;
++        AI_LOG_WARN("NullSink[%s] terminal event this=%p fd=%d events=0x%08x closing=%d closed=%d",
++                    mContainerId.c_str(),
++                    this,
++                    event.data.fd,
++                    event.events,
++                    static_cast<int>(mIsClosing),
++                    static_cast<int>(mIsClosed));
++
+         pollLoop->delSource(shared_from_this(), event.data.fd);
+ 
+         // Clean up - close the ptty fd
+         if (close(event.data.fd) != 0)
+         {
++            ++mProcessErrCount;
+             AI_LOG_SYS_ERROR(errno, "Failed to close container ptty fd %d", event.data.fd);
+         }
+     }
++    else
++    {
++        AI_LOG_DEBUG("NullSink[%s] ignored events this=%p fd=%d events=0x%08x",
++                     mContainerId.c_str(),
++                     this,
++                     event.data.fd,
++                     event.events);
++    }
+ 
+-    // Don't handle any other events
++    ++mProcessExitCount;
++    AI_LOG_DEBUG("NullSink[%s] process exit this=%p fd=%d events=0x%08x entry=%llu exit=%llu err=%llu tid=%d",
++                 mContainerId.c_str(),
++                 this,
++                 event.data.fd,
++                 event.events,
++                 static_cast<unsigned long long>(mProcessEntryCount),
++                 static_cast<unsigned long long>(mProcessExitCount),
++                 static_cast<unsigned long long>(mProcessErrCount),
++                 static_cast<int>(syscall(SYS_gettid)));
+     return;
+ }
+\ No newline at end of file
+diff --git a/rdkPlugins/Logging/source/NullSink.h b/rdkPlugins/Logging/source/NullSink.h
+index bc685d4..1f94cf9 100644
+--- a/rdkPlugins/Logging/source/NullSink.h
++++ b/rdkPlugins/Logging/source/NullSink.h
+@@ -39,5 +39,13 @@ private:
+ 
+     char mBuf[PTY_BUFFER_SIZE];
+ 
++    // Instrumentation fields for lifecycle / race diagnostics
++    bool mIsClosing;
++    bool mIsClosed;
++    uint64_t mProcessEntryCount;
++    uint64_t mProcessExitCount;
++    uint64_t mProcessHupCount;
++    uint64_t mProcessErrCount;
++
+     std::mutex mLock;
+ };
+\ No newline at end of file
